@@ -2000,7 +2000,7 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
       "AND datediff(date1, '2022-05-10') > 0")
     checkFiltersRemoved(df6, false)
     val expectedPlanFragment6 =
-      "PushedFilters: [DATE1 IS NOT NULL]"
+      "PushedFilters: [DATE1 IS NOT NULL, DATE1 >= 19128, DATE1 < 19135]"
     checkPushedInfo(df6, expectedPlanFragment6)
     checkAnswer(df6, Seq(Row("amy")))
 
