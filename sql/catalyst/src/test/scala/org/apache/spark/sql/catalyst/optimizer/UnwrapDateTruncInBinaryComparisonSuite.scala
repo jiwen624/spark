@@ -25,7 +25,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.PlanTest
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
-import org.apache.spark.sql.types.{DateType, TimestampType}
+import org.apache.spark.sql.types.DateType
 
 class UnwrapDateTruncInBinaryComparisonSuite extends PlanTest {
 
@@ -100,6 +100,8 @@ class UnwrapDateTruncInBinaryComparisonSuite extends PlanTest {
         assertRewrite(
           truncTs(unit) === instant(start), ts >= instant(start) && ts < instant(end))
     }
+    assertRewrite(truncTs("DAY", "UTC") > instant("2020-03-08T00:00:00Z"),
+      ts >= instant("2020-03-09T00:00:00Z"))
   }
 
   test("equality is rewritten only if the argument is a column or a struct field") {
@@ -130,10 +132,5 @@ class UnwrapDateTruncInBinaryComparisonSuite extends PlanTest {
     }
     assertUnchanged(truncTs("MONTH", "America/Havana") > instant("2020-10-01T04:00:00Z"))
     assertUnchanged(truncTs("DAY", "Pacific/Apia") > instant("2011-12-29T10:00:00Z"))
-    assertUnchanged(TruncDate(
-      Cast(ts, DateType, Some("America/Havana")), Literal("MM")) >= date("2020-11-01"))
-    val otherZone = Cast(Cast(ts, DateType, Some("UTC")), TimestampType, Some("Asia/Tokyo"))
-    assertUnchanged(TruncDate(
-      Cast(otherZone, DateType, Some("Asia/Tokyo")), Literal("MM")) >= date("2020-03-01"))
   }
 }

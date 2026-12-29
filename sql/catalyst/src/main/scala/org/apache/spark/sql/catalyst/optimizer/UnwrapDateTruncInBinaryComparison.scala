@@ -41,8 +41,13 @@ import org.apache.spark.unsafe.types.UTF8String
  *    and timestamp types, because the range would evaluate it twice.
  *  - `=` if the literal is not the start of a unit.
  *  - Ranges that are not within the years 1 to 9999.
- *  - Time zone dependent comparisons if a bound of the range is so close to an offset change that
+ *  - `date_trunc` if a bound of the range is so close to an offset change of the time zone that
  *    its local time is repeated, skipped or not in order with the instants around it.
+ *  - Ranges with a bound that `java.sql.Date` or `java.sql.Timestamp` cannot represent, such as
+ *    `DATE'1582-10-11'`, because filter pushdown may convert the bounds to these types.
+ *
+ * The range does not fail for values so close to the minimum date or timestamp that truncating
+ * them overflows.
  */
 object UnwrapDateTruncInBinaryComparison extends Rule[LogicalPlan] {
   override def apply(plan: LogicalPlan): LogicalPlan = plan.transformWithPruning(
@@ -75,7 +80,7 @@ object UnwrapDateTruncInBinaryComparison extends Rule[LogicalPlan] {
       if (level < MIN_LEVEL_OF_DATE_TRUNC) {
         None
       } else {
-        toRange(e, date, LocalDate.ofEpochDay(days).atStartOfDay(), level, castZones(date)) {
+        toRange(e, date, LocalDate.ofEpochDay(days).atStartOfDay(), level, None) {
           bound => Literal(bound.toLocalDate.toEpochDay.toInt, DateType)
         }
       }
@@ -87,18 +92,11 @@ object UnwrapDateTruncInBinaryComparison extends Rule[LogicalPlan] {
       } else {
         val zone = DateTimeUtils.getZoneId(timeZoneId)
         val local = microsToInstant(micros).atZone(zone).toLocalDateTime
-        toRange(e, ts, local, level, castZones(ts) + zone) {
+        toRange(e, ts, local, level, Some(zone)) {
           bound => Literal(instantToMicros(bound.atZone(zone).toInstant), TimestampType)
         }
       }
     case _ => None
-  }
-
-  private def castZones(e: Expression): Set[ZoneId] = e match {
-    case c: Cast if Cast.needsTimeZone(c.child.dataType, c.dataType) =>
-      castZones(c.child) ++ c.timeZoneId.map(DateTimeUtils.getZoneId)
-    case c: Cast => castZones(c.child)
-    case _ => Set.empty
   }
 
   private def isColumnReference(e: Expression): Boolean = e match {
@@ -133,31 +131,37 @@ object UnwrapDateTruncInBinaryComparison extends Rule[LogicalPlan] {
     }
   }
 
+  private def survivesJavaConversion(bound: Literal): Boolean = bound match {
+    case Literal(days: Int, DateType) => fromJavaDate(toJavaDate(days)) == days
+    case Literal(micros: Long, TimestampType) =>
+      fromJavaTimestamp(toJavaTimestamp(micros)) == micros
+    case _ => false
+  }
+
   private def toRange(
       e: Expression,
       instant: Expression,
       local: LocalDateTime,
       level: Int,
-      zones: Set[ZoneId])(toLiteral: LocalDateTime => Literal): Option[Expression] = {
+      zone: Option[ZoneId])(toLiteral: LocalDateTime => Literal): Option[Expression] = {
     if (local.getYear < 1 || local.getYear > 9999) return None
     val start = microsToLocalDateTime(
       truncTimestamp(localDateTimeToMicros(local), level, ZoneOffset.UTC))
     val end = nextUnit(start, level)
-    if (end.getYear > 9999 || zones.size > 1 ||
-        !zones.forall(z => isAwayFromOffsetChange(start, z) && isAwayFromOffsetChange(end, z))) {
+    if (end.getYear > 9999 ||
+        !zone.forall(z => isAwayFromOffsetChange(start, z) && isAwayFromOffsetChange(end, z))) {
       return None
     }
+    val (lower, upper) = (toLiteral(start), toLiteral(end))
+    if (!survivesJavaConversion(lower) || !survivesJavaConversion(upper)) return None
     val isStart = local == start
     e match {
       case _: EqualTo if isStart && isColumnReference(instant) =>
-        Some(And(
-          GreaterThanOrEqual(instant, toLiteral(start)), LessThan(instant, toLiteral(end))))
-      case _: GreaterThanOrEqual if isStart =>
-        Some(GreaterThanOrEqual(instant, toLiteral(start)))
-      case _: LessThan if isStart => Some(LessThan(instant, toLiteral(start)))
-      case _: GreaterThan | _: GreaterThanOrEqual =>
-        Some(GreaterThanOrEqual(instant, toLiteral(end)))
-      case _: LessThan | _: LessThanOrEqual => Some(LessThan(instant, toLiteral(end)))
+        Some(And(GreaterThanOrEqual(instant, lower), LessThan(instant, upper)))
+      case _: GreaterThanOrEqual if isStart => Some(GreaterThanOrEqual(instant, lower))
+      case _: LessThan if isStart => Some(LessThan(instant, lower))
+      case _: GreaterThan | _: GreaterThanOrEqual => Some(GreaterThanOrEqual(instant, upper))
+      case _: LessThan | _: LessThanOrEqual => Some(LessThan(instant, upper))
       case _ => None
     }
   }
