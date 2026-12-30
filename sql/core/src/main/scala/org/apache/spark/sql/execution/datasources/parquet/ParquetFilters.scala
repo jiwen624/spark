@@ -21,7 +21,7 @@ import java.lang.{Boolean => JBoolean, Byte => JByte, Double => JDouble, Float =
 import java.math.{BigDecimal => JBigDecimal}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.sql.{Date, Timestamp}
-import java.time.{Duration, Instant, LocalDate, LocalTime, Period}
+import java.time.{Duration, Instant, LocalDate, LocalDateTime, LocalTime, Period}
 import java.time.temporal.ChronoField.MICRO_OF_DAY
 import java.util.HashSet
 import java.util.Locale
@@ -39,7 +39,7 @@ import org.apache.parquet.schema.Type.Repetition
 
 import org.apache.spark.sql.catalyst.expressions.variant.{ObjectExtraction, VariantPathParser}
 import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, DateTimeUtils, IntervalUtils}
-import org.apache.spark.sql.catalyst.util.DateTimeConstants.NANOS_PER_MICROS
+import org.apache.spark.sql.catalyst.util.DateTimeConstants.{NANOS_PER_MICROS, NANOS_PER_MILLIS}
 import org.apache.spark.sql.catalyst.util.RebaseDateTime.{rebaseGregorianToJulianDays, rebaseGregorianToJulianMicros, RebaseSpec}
 import org.apache.spark.sql.execution.datasources.VariantMetadata
 import org.apache.spark.sql.execution.datasources.parquet.types.ops.{ParquetFilterOps, ParquetTypeOps}
@@ -450,6 +450,14 @@ class ParquetFilters(
     ParquetSchemaType(LogicalTypeAnnotation.timestampType(true, TimeUnit.MICROS), INT64, 0)
   private val ParquetTimestampMillisType =
     ParquetSchemaType(LogicalTypeAnnotation.timestampType(true, TimeUnit.MILLIS), INT64, 0)
+  private val ParquetTimestampNTZMicrosType =
+    ParquetSchemaType(LogicalTypeAnnotation.timestampType(false, TimeUnit.MICROS), INT64, 0)
+  private val ParquetTimestampNTZMillisType =
+    ParquetSchemaType(LogicalTypeAnnotation.timestampType(false, TimeUnit.MILLIS), INT64, 0)
+
+  // A requested field (or a parent struct) can be matched by ID to a different file column.
+  // Name-based statistics then describe the wrong values, including the wrong null counts.
+  private lazy val hasFieldIds = readSchema.exists(ParquetUtils.hasFieldIds)
 
   /**
    * Extractor that maps a Parquet field's schema to its Types Framework filter ops, if the
@@ -461,10 +469,6 @@ class ParquetFilters(
    * (TIME(MICROS) -> micros Long), which now lives in TimeTypeParquetOps.filterOps.
    */
   private object FrameworkFilterOps {
-    // A requested field (or a parent struct) can be matched by ID to a different file column.
-    // Name-based statistics then describe the wrong values, including the wrong null counts.
-    private lazy val hasFieldIds = readSchema.exists(ParquetUtils.hasFieldIds)
-
     def unapply(parquetSchemaType: ParquetSchemaType): Option[ParquetFilterOps] =
       ParquetTypeOps.filterOpsFor(
         parquetSchemaType.logicalTypeAnnotation,
@@ -483,16 +487,16 @@ class ParquetFilters(
     }
   }
 
-  private def timestampToMicros(v: Any): JLong = {
-    val gregorianMicros = v match {
-      case i: Instant => DateTimeUtils.instantToMicros(i)
-      case t: Timestamp => DateTimeUtils.fromJavaTimestamp(t)
-    }
-    datetimeRebaseSpec.mode match {
-      case LegacyBehaviorPolicy.LEGACY =>
-        rebaseGregorianToJulianMicros(datetimeRebaseSpec.timeZone, gregorianMicros)
-      case _ => gregorianMicros
-    }
+  private def timestampToMicros(v: Any): JLong = v match {
+    case ldt: LocalDateTime => DateTimeUtils.localDateTimeToMicros(ldt)
+    case i: Instant => rebaseMicros(DateTimeUtils.instantToMicros(i))
+    case t: Timestamp => rebaseMicros(DateTimeUtils.fromJavaTimestamp(t))
+  }
+
+  private def rebaseMicros(gregorianMicros: Long): Long = datetimeRebaseSpec.mode match {
+    case LegacyBehaviorPolicy.LEGACY =>
+      rebaseGregorianToJulianMicros(datetimeRebaseSpec.timeZone, gregorianMicros)
+    case _ => gregorianMicros
   }
 
   private def localTimeToMicros(v: Any): JLong = {
@@ -563,11 +567,11 @@ class ParquetFilters(
       (n: Array[String], v: Any) => FilterApi.eq(
         intColumn(n),
         Option(v).map(date => dateToDays(date).asInstanceOf[Integer]).orNull)
-    case ParquetTimestampMicrosType if pushDownTimestamp =>
+    case ParquetTimestampMicrosType | ParquetTimestampNTZMicrosType if pushDownTimestamp =>
       (n: Array[String], v: Any) => FilterApi.eq(
         longColumn(n),
         Option(v).map(timestampToMicros).orNull)
-    case ParquetTimestampMillisType if pushDownTimestamp =>
+    case ParquetTimestampMillisType | ParquetTimestampNTZMillisType if pushDownTimestamp =>
       (n: Array[String], v: Any) => FilterApi.eq(
         longColumn(n),
         Option(v).map(timestampToMillis).orNull)
@@ -614,11 +618,11 @@ class ParquetFilters(
       (n: Array[String], v: Any) => FilterApi.notEq(
         intColumn(n),
         Option(v).map(date => dateToDays(date).asInstanceOf[Integer]).orNull)
-    case ParquetTimestampMicrosType if pushDownTimestamp =>
+    case ParquetTimestampMicrosType | ParquetTimestampNTZMicrosType if pushDownTimestamp =>
       (n: Array[String], v: Any) => FilterApi.notEq(
         longColumn(n),
         Option(v).map(timestampToMicros).orNull)
-    case ParquetTimestampMillisType if pushDownTimestamp =>
+    case ParquetTimestampMillisType | ParquetTimestampNTZMillisType if pushDownTimestamp =>
       (n: Array[String], v: Any) => FilterApi.notEq(
         longColumn(n),
         Option(v).map(timestampToMillis).orNull)
@@ -660,9 +664,9 @@ class ParquetFilters(
     case ParquetDateType if pushDownDate =>
       (n: Array[String], v: Any) =>
         FilterApi.lt(intColumn(n), dateToDays(v).asInstanceOf[Integer])
-    case ParquetTimestampMicrosType if pushDownTimestamp =>
+    case ParquetTimestampMicrosType | ParquetTimestampNTZMicrosType if pushDownTimestamp =>
       (n: Array[String], v: Any) => FilterApi.lt(longColumn(n), timestampToMicros(v))
-    case ParquetTimestampMillisType if pushDownTimestamp =>
+    case ParquetTimestampMillisType | ParquetTimestampNTZMillisType if pushDownTimestamp =>
       (n: Array[String], v: Any) => FilterApi.lt(longColumn(n), timestampToMillis(v))
     case FrameworkFilterOps(ops) =>
       (n: Array[String], v: Any) => ops.makeLt(n, v)
@@ -699,9 +703,9 @@ class ParquetFilters(
     case ParquetDateType if pushDownDate =>
       (n: Array[String], v: Any) =>
         FilterApi.ltEq(intColumn(n), dateToDays(v).asInstanceOf[Integer])
-    case ParquetTimestampMicrosType if pushDownTimestamp =>
+    case ParquetTimestampMicrosType | ParquetTimestampNTZMicrosType if pushDownTimestamp =>
       (n: Array[String], v: Any) => FilterApi.ltEq(longColumn(n), timestampToMicros(v))
-    case ParquetTimestampMillisType if pushDownTimestamp =>
+    case ParquetTimestampMillisType | ParquetTimestampNTZMillisType if pushDownTimestamp =>
       (n: Array[String], v: Any) => FilterApi.ltEq(longColumn(n), timestampToMillis(v))
     case FrameworkFilterOps(ops) =>
       (n: Array[String], v: Any) => ops.makeLtEq(n, v)
@@ -738,9 +742,9 @@ class ParquetFilters(
     case ParquetDateType if pushDownDate =>
       (n: Array[String], v: Any) =>
         FilterApi.gt(intColumn(n), dateToDays(v).asInstanceOf[Integer])
-    case ParquetTimestampMicrosType if pushDownTimestamp =>
+    case ParquetTimestampMicrosType | ParquetTimestampNTZMicrosType if pushDownTimestamp =>
       (n: Array[String], v: Any) => FilterApi.gt(longColumn(n), timestampToMicros(v))
-    case ParquetTimestampMillisType if pushDownTimestamp =>
+    case ParquetTimestampMillisType | ParquetTimestampNTZMillisType if pushDownTimestamp =>
       (n: Array[String], v: Any) => FilterApi.gt(longColumn(n), timestampToMillis(v))
     case FrameworkFilterOps(ops) =>
       (n: Array[String], v: Any) => ops.makeGt(n, v)
@@ -777,9 +781,9 @@ class ParquetFilters(
     case ParquetDateType if pushDownDate =>
       (n: Array[String], v: Any) =>
         FilterApi.gtEq(intColumn(n), dateToDays(v).asInstanceOf[Integer])
-    case ParquetTimestampMicrosType if pushDownTimestamp =>
+    case ParquetTimestampMicrosType | ParquetTimestampNTZMicrosType if pushDownTimestamp =>
       (n: Array[String], v: Any) => FilterApi.gtEq(longColumn(n), timestampToMicros(v))
-    case ParquetTimestampMillisType if pushDownTimestamp =>
+    case ParquetTimestampMillisType | ParquetTimestampNTZMillisType if pushDownTimestamp =>
       (n: Array[String], v: Any) => FilterApi.gtEq(longColumn(n), timestampToMillis(v))
     case FrameworkFilterOps(ops) =>
       (n: Array[String], v: Any) => ops.makeGtEq(n, v)
@@ -866,7 +870,7 @@ class ParquetFilters(
         }
         FilterApi.in(intColumn(n), set)
 
-    case ParquetTimestampMicrosType if pushDownTimestamp =>
+    case ParquetTimestampMicrosType | ParquetTimestampNTZMicrosType if pushDownTimestamp =>
       (n: Array[String], values: Array[Any]) =>
         val set = new HashSet[JLong]()
         for (value <- values) {
@@ -874,7 +878,7 @@ class ParquetFilters(
         }
         FilterApi.in(longColumn(n), set)
 
-    case ParquetTimestampMillisType if pushDownTimestamp =>
+    case ParquetTimestampMillisType | ParquetTimestampNTZMillisType if pushDownTimestamp =>
       (n: Array[String], values: Array[Any]) =>
         val set = new HashSet[JLong]()
         for (value <- values) {
@@ -976,6 +980,7 @@ class ParquetFilters(
     if (value == null) {
       return fieldType match {
         case FrameworkFilterOps(ops) => ops.acceptsNullFilter(readType)
+        case ParquetTimestampNTZMicrosType | ParquetTimestampNTZMillisType => !hasFieldIds
         case _ => true
       }
     }
@@ -1007,6 +1012,14 @@ class ParquetFilters(
           case t: Timestamp => t.getNanos % NANOS_PER_MICROS == 0
           case _ => false
         }
+      case ParquetTimestampNTZMicrosType if !hasFieldIds => value match {
+        case ldt: LocalDateTime => ldt.getNano % NANOS_PER_MICROS == 0
+        case _ => false
+      }
+      case ParquetTimestampNTZMillisType if !hasFieldIds => value match {
+        case ldt: LocalDateTime => ldt.getNano % NANOS_PER_MILLIS == 0
+        case _ => false
+      }
       // The type that a Types Framework field is read as should not make the reader change the
       // stored values, e.g. truncate TIME(MICROS) values to TIME(3), because Parquet evaluates the
       // pushed filter against the stored values. A field without a known read type is not pushed

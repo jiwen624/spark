@@ -835,6 +835,88 @@ abstract class ParquetFilterSuite extends ParquetTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-63447: filter pushdown - timestamp_ntz") {
+    import testImplicits._
+    val data = Seq(
+      "1000-06-14T08:28:53.123456",
+      "1582-06-15T08:28:53.123456",
+      "1900-06-16T08:28:53.123456",
+      "2018-06-17T08:28:53.123456").map(LocalDateTime.parse(_))
+    val Seq(ts1, ts2, ts3, ts4) = data
+
+    Seq(CORRECTED, LEGACY).foreach { rebaseMode =>
+      withSQLConf(SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key -> rebaseMode.toString) {
+        withNestedParquetDataFrame(data.map(Tuple1(_)).toDF()) { case (inputDF, colName, fun) =>
+          implicit val df: DataFrame = inputDF
+          def rows(values: LocalDateTime*): Seq[Row] = values.map(v => Row(fun(v)))
+
+          val tsAttr = df(colName).expr
+          assert(tsAttr.dataType === TimestampNTZType)
+
+          checkFilterPredicate(tsAttr.isNull, classOf[Eq[_]], Seq.empty[Row])
+          checkFilterPredicate(tsAttr.isNotNull, classOf[NotEq[_]], rows(data: _*))
+          checkFilterPredicate(tsAttr === ts1, classOf[Eq[_]], rows(ts1))
+          checkFilterPredicate(tsAttr <=> ts1, classOf[Eq[_]], rows(ts1))
+          checkFilterPredicate(tsAttr =!= ts1, classOf[NotEq[_]], rows(ts2, ts3, ts4))
+          checkFilterPredicate(tsAttr < ts2, classOf[Lt[_]], rows(ts1))
+          checkFilterPredicate(tsAttr <= ts1, classOf[LtEq[_]], rows(ts1))
+          checkFilterPredicate(tsAttr > ts1, classOf[Gt[_]], rows(ts2, ts3, ts4))
+          checkFilterPredicate(tsAttr >= ts2, classOf[GtEq[_]], rows(ts2, ts3, ts4))
+          withSQLConf(SQLConf.PARQUET_FILTER_PUSHDOWN_INFILTERTHRESHOLD.key -> "1") {
+            checkFilterPredicate(
+              In(tsAttr, Seq(Literal(ts1), Literal(ts4))), classOf[FilterIn[_]], rows(ts1, ts4))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-63447: push down timestamp_ntz filters only if the file can store the value") {
+    val parquetFilters = createParquetFilters(MessageTypeParser.parseMessageType(
+      """message root {
+        |  optional int64 millis(TIMESTAMP(MILLIS,false));
+        |  optional int64 micros(TIMESTAMP(MICROS,false));
+        |}""".stripMargin))
+    val filters = Seq[(String, Any) => sources.Filter](
+      sources.EqualTo(_, _),
+      (n, v) => sources.Not(sources.EqualTo(n, v)),
+      sources.LessThan(_, _),
+      sources.LessThanOrEqual(_, _),
+      sources.GreaterThan(_, _),
+      sources.GreaterThanOrEqual(_, _),
+      (n, v) => sources.In(n, Array[Any](v)))
+    Seq(
+      ("millis", "2020-01-01T00:00:00.001", "2020-01-01T00:00:00.001001"),
+      ("micros", "2020-01-01T00:00:00.000001", "2020-01-01T00:00:00.000001001")
+    ).foreach { case (name, storable, tooPrecise) =>
+      filters.foreach { filter =>
+        assert(parquetFilters.createFilter(filter(name, LocalDateTime.parse(storable))).isDefined)
+        assert(parquetFilters.createFilter(filter(name, LocalDateTime.parse(tooPrecise))).isEmpty)
+        assert(parquetFilters.createFilter(filter(name, Instant.parse(storable + "Z"))).isEmpty)
+      }
+    }
+  }
+
+  test("SPARK-63447: timestamp_ntz filters on columns matched by field ID") {
+    def schema(fields: (String, Long)*): StructType = StructType(fields.map { case (name, id) =>
+      StructField(name, TimestampNTZType, metadata =
+        new MetadataBuilder().putLong(ParquetUtils.FIELD_ID_METADATA_KEY, id).build())
+    })
+    val ts = LocalDateTime.parse("2020-01-01T00:00:00")
+    withSQLConf(
+        SQLConf.PARQUET_FIELD_ID_WRITE_ENABLED.key -> "true",
+        SQLConf.PARQUET_FIELD_ID_READ_ENABLED.key -> "true") {
+      withTempPath { dir =>
+        spark.createDataFrame(
+          spark.sparkContext.parallelize(Seq(Row(ts, null)), 1), schema("a" -> 1, "b" -> 2))
+          .write.parquet(dir.getCanonicalPath)
+        val df = spark.read.schema(schema("b" -> 1, "a" -> 2)).parquet(dir.getCanonicalPath)
+        checkAnswer(df.where(df("b") === ts), Row(ts, null))
+        checkAnswer(df.where(df("a").isNull), Row(ts, null))
+      }
+    }
+  }
+
   test("filter pushdown - decimal") {
     Seq(
       (false, Decimal.MAX_INT_DIGITS), // int32Writer
